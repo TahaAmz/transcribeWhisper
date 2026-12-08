@@ -1,4 +1,6 @@
 import gc
+from pickle import NONE
+from tqdm import tqdm
 import subprocess
 from pathlib import Path
 from faster_whisper import WhisperModel
@@ -22,23 +24,22 @@ SHOW_TIMESTAMPS = False
 
 # ==== Inference configuration ====
 DEVICE = "cuda"
-COMPUTE_TYPE = "float16"
+COMPUTE_TYPE = "float16"    # "int8_float16"
 
 # ==== Transcription configuration ====
-BEAM_SIZE = 5
-LANGUAGE = None  # None = automatic language detection
+BEAM_SIZE = 5   # 8
+NO_SPEECH_THRESHOLD = 0.8
+VAD_FILTER = False
+LANGUAGE = "fa"  # None = automatic language detection
                  # "en" = English
                  # "fa" = Persian
-
-# Video audio extraction configuration
-AUDIO_BITRATE = "192k"
 
 # File handling and Formats
 OVERWRITE_AUDIO = False
 OVERWRITE_TRANSCRIPTS = False
 
-AUDIO_EXTENSIONS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus",
-                    ".wma", ".aac", ".mp2", ".aiff", ".aif"}
+AUDIO_EXTENSIONS = {".mka", ".wav", ".mp3", ".m4a", ".flac", ".ogg",
+                    ".opus", ".wma", ".aac", ".mp2", ".aiff", ".aif"}
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv",".flv",
                     ".webm", ".mpeg", ".mpg", ".m4v", ".ts", ".3gp"}
@@ -83,12 +84,15 @@ def find_files(directory: Path, extensions: set) -> list:
 
 def extract_audio(video_file: Path) -> Path | None:
     """Extract audio from a video using FFmpeg."""
-    audio_file = SOUNDS_DIR / f"{video_file.stem}.m4a"
+    audio_file = SOUNDS_DIR / f"{video_file.stem}.mka"
+
     if audio_file.exists() and not OVERWRITE_AUDIO:
         print(f"Audio already exists, skipping extraction: "
               f"{audio_file.name}")
         return audio_file
+    
     print(f"\nExtracting audio: {video_file.name}")
+
     command = [
         "ffmpeg",
         "-hide_banner",
@@ -97,9 +101,7 @@ def extract_audio(video_file: Path) -> Path | None:
         "-i", str(video_file),
         "-map", "0:a:0",
         "-vn",
-        "-c:a", "aac",
-        "-b:a", AUDIO_BITRATE,
-        "-movflags", "+faststart",
+        "-c:a", "copy",
         str(audio_file)]
     try:
         subprocess.run(
@@ -110,15 +112,49 @@ def extract_audio(video_file: Path) -> Path | None:
         print(f"Audio extracted successfully: {audio_file.name}")
         return audio_file
     
-    except FileNotFoundError:
-        print("ERROR: FFmpeg was not found.")
-        print("Make sure FFmpeg is installed and available in PATH.")
-        return None
-
     except subprocess.CalledProcessError as error:
-        print(f"ERROR extracting {video_file.name}:")
-        print(error.stderr.strip())
-        return None
+        print("Audio stream copying failed.")
+        print("Trying WAV conversion as a fallback...")
+        if audio_file.exists():
+            audio_file.unlink()
+        
+        audio_file = SOUNDS_DIR / f"{video_file.stem}.wav"
+        fallback_command = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-y",
+            "-i", str(video_file),
+            "-map", "0:a:0",
+            "-vn",
+            "-c:a", "pcm_s16le",
+            "-ar", "16000",
+            "-ac", "1",
+            str(audio_file)]
+
+        try:
+            subprocess.run(
+                fallback_command,
+                check=True,
+                capture_output=True,
+                text=True)
+            print(f"WAV fallback successful: {audio_file.name}")
+            return audio_file
+
+        except FileNotFoundError:
+            print("ERROR: FFmpeg was not found.")
+            print("Make sure FFmpeg is installed and available in PATH.")
+            return None
+
+        except subprocess.CalledProcessError as fallback_error:
+            print(f"ERROR extracting {video_file.name}:")
+            print("Original extraction error:")
+            print(error.stderr.strip())
+            print("\nWAV fallback error:")
+            print(fallback_error.stderr.strip())
+            if audio_file.exists():
+                audio_file.unlink()
+            return None
 
 def process_videos():
     """Extract audio from all supported videos."""
@@ -169,13 +205,20 @@ def transcribe(model: WhisperModel, audio_file: Path) -> bool:
         segments, info = model.transcribe(
             str(audio_file),
             beam_size=BEAM_SIZE,
-            language=LANGUAGE)
+            language=LANGUAGE,
+            no_speech_threshold=NO_SPEECH_THRESHOLD,
+            vad_filter=VAD_FILTER,
+            condition_on_previous_text=True)
 
         temporary_file = transcript_file.with_suffix(".tmp")
         segment_count = 0
 
         with temporary_file.open("w", encoding="utf-8") as output:
-            for segment in segments:
+            for segment in tqdm(
+            segments,
+            desc="Transcribing",
+            unit="segment",
+            dynamic_ncols=True):
                 clean_text = segment.text.strip()
                 if SHOW_TIMESTAMPS:
                     start_time = format_timestamp(segment.start)
